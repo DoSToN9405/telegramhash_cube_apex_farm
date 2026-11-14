@@ -6,7 +6,7 @@ tg: 771727049 (Apex)
 speed notes:
   server rejects check_win with "Too fast!" if clear < ~12-15s wall time.
   bottleneck is min game duration, not tap spacing.
-  we clear as fast as possible, then wait only the remaining min window.
+  we clear as fast as possible using local 3D raycast culling, then wait only the remaining min window.
 
 409 session_superseded: only ONE client per uid (Actions XOR termux).
 
@@ -43,15 +43,24 @@ INIT = os.environ.get("TH_INIT") or (
 
 GAMES = int(sys.argv[1]) if len(sys.argv) > 1 else 1
 
-# --- speed knobs ---
-DELAY_BETWEEN_GAMES = 1.2          # was 3.5
-DELAY_BETWEEN_TAPS = 0.0           # fire next face ASAP on fail
-MIN_GAME_SECONDS = 13.0            # server "too fast" floor ~12-15s
+# --- Настройки скорости ---
+DELAY_BETWEEN_GAMES = 1.2
+DELAY_BETWEEN_TAPS = 0.0
+MIN_GAME_SECONDS = 13.0            # Лимит сервера "Too fast!" (~12-15 сек)
 WIN_PAUSE = 0.4
 AD_PAUSE = 0.15
 RESYNC_PAUSE = 0.05
 MAX_CLEAR_SEC = 75
 ALL_FACES = ("top", "bottom", "left", "right", "front", "back")
+
+FACE_DELTAS = {
+    "right": (1, 0, 0),
+    "left": (-1, 0, 0),
+    "top": (0, 1, 0),
+    "bottom": (0, -1, 0),
+    "front": (0, 0, 1),
+    "back": (0, 0, -1),
+}
 
 LOCK_PATH = (
     "/tmp/cube_farm_apex.lock"
@@ -71,9 +80,9 @@ def acquire_lock() -> None:
             with open(LOCK_PATH) as f:
                 old = f.read().strip()
             if age < 7200:
-                log(f"LOCK busy {old} age={int(age)}s — stop other instance or rm {LOCK_PATH}")
+                log(f"LOCK busy {old} age={int(age)}s — останови другой процесс или удали {LOCK_PATH}")
                 sys.exit(2)
-            log(f"stale lock age={int(age)}s, taking over")
+            log(f"stale lock age={int(age)}s, перехватываю")
         except Exception:
             pass
     with open(LOCK_PATH, "w") as f:
@@ -301,30 +310,20 @@ class CubeFarm:
         self._raise_http(r)
         return r.json()
 
-    def try_remove_cell(self, pos: list, faces) -> dict:
-        # listed faces first (usually one is reachable), then remaining
-        ordered = []
-        for f in list(faces or []):
-            if f not in ordered:
-                ordered.append(f)
-        for f in ALL_FACES:
-            if f not in ordered:
-                ordered.append(f)
-        last = {"success": False}
-        for face in ordered:
-            try:
-                res = self.remove(pos, face)
-            except (SessionSuperseded, RateLimited):
-                raise
-            except Exception:
-                continue
-            last = res
-            if res.get("success"):
-                return res
-            # unreachable/invalid — next face immediately
-            if DELAY_BETWEEN_TAPS > 0:
-                time.sleep(DELAY_BETWEEN_TAPS)
-        return last
+    @staticmethod
+    def is_face_unblocked(pos: tuple, face: str, occupied: set, bounds: tuple) -> bool:
+        dx, dy, dz = FACE_DELTAS.get(face, (0, 0, 0))
+        if dx == dy == dz == 0:
+            return True
+        x, y, z = pos
+        min_x, max_x, min_y, max_y, min_z, max_z = bounds
+        while min_x <= x <= max_x and min_y <= y <= max_y and min_z <= z <= max_z:
+            x += dx
+            y += dy
+            z += dz
+            if (x, y, z) in occupied:
+                return False
+        return True
 
     def clear_cube(self, state: dict) -> bool:
         t0 = time.time()
@@ -332,26 +331,63 @@ class CubeFarm:
         for _round in range(40):
             if not state:
                 return True
-            progress = 0
-            # outer-ish order helps less than trying every face; shuffle is fine
-            keys = list(state.keys())
-            random.shuffle(keys)
-            for key in keys:
-                faces = state.get(key) or []
+
+            # Строим 3D-карту занятых координат для локальной фильтрации закрытых граней
+            occupied = set()
+            cell_faces = {}
+            for key, faces in state.items():
                 try:
-                    pos = [int(x) for x in key.split(",")]
+                    pt = tuple(int(x) for x in key.split(","))
+                    occupied.add(pt)
+                    if isinstance(faces, list):
+                        cell_faces[pt] = faces
+                    elif isinstance(faces, str):
+                        cell_faces[pt] = [faces]
+                    else:
+                        cell_faces[pt] = []
                 except ValueError:
                     continue
-                res = self.try_remove_cell(pos, faces)
-                if res.get("success"):
-                    progress += 1
-                    if res.get("last"):
-                        log(f"last cell {pos} clear={time.time()-t0:.1f}s")
-                        return True
+
+            if not occupied:
+                return True
+
+            xs = [p[0] for p in occupied]
+            ys = [p[1] for p in occupied]
+            zs = [p[2] for p in occupied]
+            bounds = (min(xs), max(xs), min(ys), max(ys), min(zs), max(zs))
+
+            progress = 0
+            pts = list(occupied)
+            random.shuffle(pts)
+
+            for pt in pts:
+                if pt not in occupied:
+                    continue
+                # Сначала проверяем грани, пришедшие от сервера, затем остальные
+                candidates = list(dict.fromkeys((cell_faces.get(pt) or []) + list(ALL_FACES)))
+                for face in candidates:
+                    if not self.is_face_unblocked(pt, face, occupied, bounds):
+                        continue
+                    try:
+                        res = self.remove(list(pt), face)
+                    except (SessionSuperseded, RateLimited):
+                        raise
+                    except Exception:
+                        continue
+                    if res.get("success"):
+                        occupied.discard(pt)
+                        progress += 1
+                        if res.get("last"):
+                            log(f"last cell {list(pt)} clear={time.time()-t0:.1f}s")
+                            return True
+                        break
+                    if DELAY_BETWEEN_TAPS > 0:
+                        time.sleep(DELAY_BETWEEN_TAPS)
+
             if RESYNC_PAUSE:
                 time.sleep(RESYNC_PAUSE)
             state = self.get_cube(False)
-            if state is None or not state:
+            if not state:
                 return True
             if isinstance(state, dict) and state.get("ad_required"):
                 log("ad mid-clear")
@@ -369,12 +405,12 @@ class CubeFarm:
         return False
 
     def play_one(self) -> dict:
-        t0 = time.time()
         state = self.ensure_cube()
+        t0 = time.time()  # Засекаем старт строго после получения куба и прохождения рекламы
         log(f"cube cells={len(state)}")
         last = self.clear_cube(state)
         elapsed = time.time() - t0
-        # only wait remaining floor so check_win is accepted
+        # Ждем остаток времени до MIN_GAME_SECONDS, чтобы сервер принял победу
         wait = max(0.0, MIN_GAME_SECONDS - elapsed) + WIN_PAUSE
         if wait > 0:
             time.sleep(wait)
@@ -401,10 +437,10 @@ def main() -> None:
         try:
             farm.play_one()
             farm._conflict_streak = 0
-        except SessionSuperseded as e:
+        except SessionSuperseded:
             farm._conflict_streak += 1
             wait = min(90, 12 * farm._conflict_streak)
-            log(f"superseded streak={farm._conflict_streak} cooldown {wait}s (kill other client)")
+            log(f"superseded streak={farm._conflict_streak} cooldown {wait}s (останови второй клиент)")
             time.sleep(wait)
             try:
                 farm.session_start()
